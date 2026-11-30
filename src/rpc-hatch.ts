@@ -148,12 +148,18 @@ export function startRpcHatch(opts: {
   });
   // 0.2.5 (ENG-6099): the socket is owner-only (0600). bridge-spawn.ts refuses any other mode, and a Neon persona
   // (Pretzel) could not spawn a lane through this hatch at 0775. umask covers the bind; chmod makes it certain.
+  // 0.2.6: restore the umask SYNCHRONOUSLY. 0.2.5 restored it in the async listen callback, so the agy ACP child
+  // spawned in between inherited umask 0177 and made its brain/<session> dir 0600 (no x): every turn ended in
+  // ~0.5 s with no output (Pretzel 23:27:58Z 11-30). umask is process-wide; never hold it across an await/callback.
   const oldMask = process.umask(0o177);
-  server.listen(opts.sockPath, () => {
+  try {
+    server.listen(opts.sockPath, () => {
+      try { chmodSync(opts.sockPath, 0o600); } catch (e) { opts.log("error", "rpc hatch chmod 0600 failed", { sock: opts.sockPath, err: String(e) }); }
+      opts.log("info", "rpc hatch listening", { sock: opts.sockPath });
+    });
+  } finally {
     process.umask(oldMask);
-    try { chmodSync(opts.sockPath, 0o600); } catch (e) { opts.log("error", "rpc hatch chmod 0600 failed", { sock: opts.sockPath, err: String(e) }); }
-    opts.log("info", "rpc hatch listening", { sock: opts.sockPath });
-  });
+  }
 
   return {
     sockPath: opts.sockPath,

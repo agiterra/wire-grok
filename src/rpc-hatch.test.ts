@@ -68,3 +68,17 @@ test("socket is owner-only (0600): bridge-spawn.ts refuses any other mode (ENG-6
     expect(process.umask()).toBe(before);
   } finally { hatch.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("umask is restored synchronously: a child spawned right after start must not inherit 0177 (0.2.6)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "grok-rpc-"));
+  const sock = join(dir, "rpc.sock");
+  const key = (await crypto.subtle.generateKey({ name: "Ed25519" } as any, true, ["sign", "verify"])) as CryptoKeyPair;
+  const before = process.umask();
+  const hatch = startRpcHatch({ sockPath: sock, url: "http://127.0.0.1:1", agentId: "t", signingKey: key.privateKey, log: () => {} });
+  try {
+    // No await before this check: the 0.2.5 bug held 0177 until the async listen callback ran.
+    expect(process.umask()).toBe(before);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(statSync(sock).mode & 0o777).toBe(0o600);
+  } finally { hatch.close(); rmSync(dir, { recursive: true, force: true }); }
+});
