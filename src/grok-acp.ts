@@ -92,6 +92,13 @@ export const AGY_AUTH_REQUIRED_RE = /^\s*\u26a0\s*Verification Required\s*$/;
  * Narrow on purpose: RESOURCE_EXHAUSTED, or a 429 / "quota" together with exceeded|exhausted wording. A bare rate-limit
  * 429 is NOT matched (it is not exhaustion). Never observed live yet: the raw error text rides on the line verbatim.
  */
+/**
+ * 0.2.4 (ENG-6100): agy's whole answer when the Gemini API call itself fails. agy does NOT reject session/prompt: it
+ * streams one agent_message_chunk "\n\u26a0 <STATUS> (code <n>): <message>\n" and resolves stopReason end_turn with no
+ * usage (probed live as _ephemeral 2026-11-30, agy 1.5.13, an MCP tool with an array lacking `items` -> 400). Anchored
+ * on the whole text, so a model that merely quotes such a line is not an error. Groups: status, code, message.
+ */
+export const AGY_VENDOR_ERROR_RE = /^\s*\u26a0\s*([A-Z][A-Z_]+)\s*\(code (\d{3})\):\s*([\s\S]*?)\s*$/;
 export const AGY_QUOTA_RE = /RESOURCE_EXHAUSTED|\bquota\b[^"]{0,80}\b(exceeded|exhausted|reached)\b|\b(exceeded|exhausted|reached)\b[^"]{0,80}\bquota\b/i;
 type Pending = { resolve: (v: Json) => void; reject: (e: Error) => void };
 
@@ -424,6 +431,12 @@ export class GrokAcpClient {
             timeout: { idleMs: turn.limitMs, cancelHonored: true, phase: turn.phase } });
         } else if (this.agent === "antigravity" && AGY_AUTH_REQUIRED_RE.test(turn.text)) {
           this.finishTurn(turn, { status: "auth_required", stopReason: r.stopReason ?? null, text: turn.text.trim() });
+        } else if (this.agent === "antigravity" && AGY_VENDOR_ERROR_RE.test(turn.text)) {
+          // ENG-6100: agy's end_turn here is a failed model call, not an answer. Report it as one.
+          const [, status, code, message] = AGY_VENDOR_ERROR_RE.exec(turn.text)!;
+          const err = turn.text.trim();
+          this.finishTurn(turn, { status: AGY_QUOTA_RE.test(err) ? "quota_exhausted" : "error", stopReason: r.stopReason ?? null,
+            usage, err, vendor: { status, code: Number(code), message } });
         } else {
           this.finishTurn(turn, { status: r.stopReason ?? "end_turn", usage });
         }

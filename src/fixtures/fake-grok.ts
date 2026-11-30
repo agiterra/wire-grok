@@ -9,6 +9,9 @@
  *                 n times, then resolves end_turn (a sub-agent working in its own session, 0.1.13)
  *   SUBAGENT_STALL:<n>  the same n writes, then never answers (a sub-agent that went quiet)
  *   AUTHREQ       (agy, 0.2.0) one agent_message_chunk "\n\u26a0 Verification Required\n", then end_turn
+ *   VENDOR400     (agy, 0.2.4) the live 2026-11-30 shape of a Gemini API error: one agent_message_chunk
+ *                 "\n\u26a0 INVALID_ARGUMENT (code 400): <message>\n", then end_turn with NO usage (ENG-6100 probe)
+ *   VENDOR_QUOTA  (agy, 0.2.4) the same shape with RESOURCE_EXHAUSTED (code 429) (shape assumed from VENDOR400)
  *   USAGE_TOP     (agy, 0.2.0) end_turn with usage at result.usage (agy's shape), not result._meta.usage
  *   QUOTA         (agy, 0.2.3) session/prompt JSON-RPC error 429 RESOURCE_EXHAUSTED (shape assumed: never observed live)
  *   RATE429       (agy, 0.2.3) session/prompt error 429 "Too many requests" (a rate limit, NOT exhaustion)
@@ -51,6 +54,13 @@ process.stdin.on("data", (chunk: string) => {
       if (text === "STALL") { /* never answer */ }
       else if (text === "AUTHREQ") {
         out({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\u26a0 Verification Required\n" } } } });
+        out({ id: m.id, result: { stopReason: "end_turn" } });
+      }
+      else if (text === "VENDOR400" || text === "VENDOR_QUOTA") {
+        const body = text === "VENDOR400"
+          ? "INVALID_ARGUMENT (code 400): * GenerateContentRequest.tools[14].function_declarations[0].parameters.properties[blocks].items: missing field."
+          : "RESOURCE_EXHAUSTED (code 429): Quota exceeded for gemini-4-neon.";
+        out({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\u26a0 ${body}\n` } } } });
         out({ id: m.id, result: { stopReason: "end_turn" } });
       }
       else if (text === "QUOTA") out({ id: m.id, error: { code: 429, message: "RESOURCE_EXHAUSTED: Quota exceeded for gemini-4-neon", data: { retryDelay: "3600s" } } });

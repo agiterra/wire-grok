@@ -47,6 +47,7 @@ import { startRpcHatch } from "./rpc-hatch.js";
 import { isCancelTopic, decideCancel, DEFAULT_CONTROL_ALLOW } from "./control.js";
 import { sendSignedMessage } from "@agiterra/wire-tools/http";
 import { LogSink } from "./log-sink.ts";
+import { turnErrorNote, ERROR_STATUSES, type TurnErrorFields } from "./turn-error.ts";
 import { newestSessionWriteMs, newestFileWriteMs } from "./session-activity.ts";
 import pkg from "../package.json" with { type: "json" };
 import { turnTimeoutFromEnv, timeoutNotice, DEFAULT_TIMEOUT_NOTIFY, type TimeoutInfo } from "./turn-timeout.js";
@@ -139,6 +140,9 @@ function activityProbe(): (() => number | null) | undefined {
 }
 
 let lastCtx: { used: number; size: number | null } | null = null;
+/** ENG-6100: the note for the next injected turn after a failed one, and whether we are inside a run of failures. */
+let pendingErrorNote = "";
+let inErrorRun = false;
 
 const grok = new GrokAcpClient({
   cwd: projectDir,
@@ -158,10 +162,16 @@ const grok = new GrokAcpClient({
       if (u?.sessionUpdate === "usage_update" && typeof u.used === "number") lastCtx = { used: u.used, size: typeof u.size === "number" ? u.size : null };
     }
     if (method === "turn/completed") {
-      const turn = (params as { turn?: { id?: string; status?: string; usage?: unknown; timeout?: TimeoutInfo; err?: string } }).turn;
+      const turn = (params as { turn?: { id?: string; status?: string; usage?: unknown; timeout?: TimeoutInfo; err?: string; vendor?: TurnErrorFields["vendor"] } }).turn;
       // 0.2.3: status quota_exhausted|error carries err (the raw JSON-RPC error); agy-quota-watch reads these lines.
       log(["timeout", "auth_required", "quota_exhausted", "error"].includes(turn?.status ?? "") ? "error" : "info", "turn completed",
-        { status: turn?.status, model, usage: turn?.usage, ctx: lastCtx, timeout: turn?.timeout, err: turn?.err });
+        { status: turn?.status, model, usage: turn?.usage, ctx: lastCtx, timeout: turn?.timeout, err: turn?.err, vendor: turn?.vendor });
+      // 0.2.4 (ENG-6100): a failed model call is carried into the next turn, and the first of a run goes on the Wire.
+      if (ERROR_STATUSES.includes(turn?.status ?? "")) {
+        pendingErrorNote = turnErrorNote(turn ?? {}, activeBatch);
+        if (!inErrorRun) reportTurnError(turn?.id ?? activeTurnId, turn ?? {}, activeBatch);
+        inErrorRun = true;
+      } else if (turn?.status !== "timeout" && turn?.status !== "auth_required") inErrorRun = false;
       if (turn?.status === "timeout" && turn.timeout) reportTimeout(turn.id ?? activeTurnId, turn.timeout, activeBatch);
       if (turn?.status === "auth_required") reportAuthRequired(turn.id ?? activeTurnId, activeBatch);
       activeTurnId = "";
@@ -203,10 +213,30 @@ function reportAuthRequired(turnId: string, batch: QueuedEvent[]): void {
   }
 }
 
+/**
+ * ENG-6100: the first failed turn of a run is sent to the timeout notify list. One per run, not one per turn: a
+ * persistent error (a bad tool schema) fails every turn, and a message per turn would flood the recipient.
+ */
+function reportTurnError(turnId: string, fields: TurnErrorFields, batch: QueuedEvent[]): void {
+  const dests = (process.env.GROK_TURN_TIMEOUT_NOTIFY ?? DEFAULT_TIMEOUT_NOTIFY).split(",").map((s) => s.trim()).filter(Boolean);
+  const payload = { lane: agentId, turnId, agent: acpAgent, model, status: fields.status, vendor: fields.vendor ?? null,
+    err: (fields.err ?? "").slice(0, 2000),
+    detail: "A model call failed and the turn produced no answer. Later failures in the same run are logged to bridge.log only.",
+    unanswered: batch.map((e) => ({ topic: e.topic, source: e.source ?? null, seq: e.seq ?? null })) };
+  if (!signingKey) { log("error", "turn error NOT reported — no signing key yet", { turnId, dests }); return; }
+  for (const dest of dests) {
+    sendSignedMessage(wireUrl, agentId, signingKey, "bridge.turn.error", payload, dest)
+      .then(() => log("info", "bridge.turn.error sent", { to: dest, turnId }))
+      .catch((e: unknown) => log("error", "bridge.turn.error send failed", { to: dest, turnId, err: String(e), stack: (e as Error)?.stack }));
+  }
+}
+
 async function pump(): Promise<void> {
   const batch = gate.take();
   if (!batch) return;
-  const text = await enrichInjectedPrompt(formatBatch(batch, { dest: agentId }), { cwd: projectDir, log });
+  const note = pendingErrorNote;
+  pendingErrorNote = "";
+  const text = note + await enrichInjectedPrompt(formatBatch(batch, { dest: agentId }), { cwd: projectDir, log });
   log("info", "injecting turn", { events: batch.length, pending: gate.pending });
   try {
     activeBatch = batch;
@@ -216,6 +246,7 @@ async function pump(): Promise<void> {
     // next completion or event retries; never drop the batch silently.
     log("error", "session/prompt failed — requeueing batch", { err: String(e) });
     gate.complete();
+    pendingErrorNote = note + pendingErrorNote; // the note rides with the requeued batch
     for (const ev of batch) gate.push(ev);
   }
 }

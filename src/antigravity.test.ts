@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, existsSync, writeFileSync, mkdirSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { GrokAcpClient, acpAgentFromEnv, buildAgyAcpArgs, AGY_AUTH_REQUIRED_RE, AGY_QUOTA_RE } from "./grok-acp.js";
+import { GrokAcpClient, acpAgentFromEnv, buildAgyAcpArgs, AGY_AUTH_REQUIRED_RE, AGY_QUOTA_RE, AGY_VENDOR_ERROR_RE } from "./grok-acp.js";
 import { newestFileWriteMs } from "./session-activity.ts";
 
 // 0.2.0: ACP_AGENT=antigravity (Google agy acp). Shapes from the 2026-11-20 agy 1.5.13 probes.
@@ -100,6 +100,31 @@ describe("antigravity client against the fake", () => {
     await h.c.startTurn(threadId, "USAGE_TOP");
     await until(() => h.done.length === 3);
     expect(h.done[2]).toMatchObject({ status: "end_turn" });
+  });
+
+  test("ENG-6100: a Gemini API error answered as end_turn completes as error with the vendor status and message", async () => {
+    const h = await agy();
+    await h.c.start();
+    const { threadId } = await h.c.ensureThread(null);
+    await h.c.startTurn(threadId, "VENDOR400");
+    await until(() => h.done.length === 1);
+    expect(h.done[0]).toMatchObject({ status: "error", stopReason: "end_turn",
+      vendor: { status: "INVALID_ARGUMENT", code: 400, message: expect.stringContaining("properties[blocks].items: missing field") } });
+    expect((h.done[0] as { err?: string }).err).toContain("INVALID_ARGUMENT (code 400)");
+    await h.c.startTurn(threadId, "VENDOR_QUOTA");
+    await until(() => h.done.length === 2);
+    expect(h.done[1]).toMatchObject({ status: "quota_exhausted", vendor: { status: "RESOURCE_EXHAUSTED", code: 429 } });
+    // regression (AC4): a normal turn still completes end_turn with its usage
+    await h.c.startTurn(threadId, "USAGE_TOP");
+    await until(() => h.done.length === 3);
+    expect(h.done[2]).toMatchObject({ status: "end_turn", usage: { totalTokens: 7 } });
+    expect((h.done[2] as { vendor?: unknown }).vendor).toBeUndefined();
+  });
+
+  test("AGY_VENDOR_ERROR_RE: agy's whole error answer only, not a mention of one", () => {
+    expect(AGY_VENDOR_ERROR_RE.exec("\n\u26a0 INVALID_ARGUMENT (code 400): * bad field.\n")?.slice(1)).toEqual(["INVALID_ARGUMENT", "400", "* bad field."]);
+    expect(AGY_VENDOR_ERROR_RE.test("The log said \u26a0 INVALID_ARGUMENT (code 400): x")).toBe(false);
+    expect(AGY_VENDOR_ERROR_RE.test("\n\u26a0 Verification Required\n")).toBe(false);
   });
 
   test("AGY_QUOTA_RE: exhaustion wording only", () => {
