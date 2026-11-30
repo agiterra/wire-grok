@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createConnection } from "net";
@@ -54,4 +54,17 @@ test("refuses destinations and methods outside the Codex hatch's list before any
   } finally {
     globalThis.fetch = realFetch; hatch.close(); rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("socket is owner-only (0600): bridge-spawn.ts refuses any other mode (ENG-6099)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "grok-rpc-"));
+  const sock = join(dir, "rpc.sock");
+  const key = (await crypto.subtle.generateKey({ name: "Ed25519" } as any, true, ["sign", "verify"])) as CryptoKeyPair;
+  const before = process.umask();
+  const hatch = startRpcHatch({ sockPath: sock, url: "http://127.0.0.1:1", agentId: "t", signingKey: key.privateKey, log: () => {} });
+  try {
+    await new Promise((r) => setTimeout(r, 50));
+    expect(statSync(sock).mode & 0o777).toBe(0o600);
+    expect(process.umask()).toBe(before);
+  } finally { hatch.close(); rmSync(dir, { recursive: true, force: true }); }
 });

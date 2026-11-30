@@ -4,7 +4,7 @@
  * rpc.request over HTTP and correlates rpc.reply frames from the SSE.
  * No second Wire SSE.
  */
-import { existsSync, unlinkSync } from "fs";
+import { chmodSync, existsSync, unlinkSync } from "fs";
 import { createServer, type Server } from "net";
 import { sendSignedMessage, type WireEvent } from "@agiterra/wire-tools/http";
 
@@ -146,8 +146,14 @@ export function startRpcHatch(opts: {
       })();
     });
   });
-  server.listen(opts.sockPath);
-  opts.log("info", "rpc hatch listening", { sock: opts.sockPath });
+  // 0.2.5 (ENG-6099): the socket is owner-only (0600). bridge-spawn.ts refuses any other mode, and a Neon persona
+  // (Pretzel) could not spawn a lane through this hatch at 0775. umask covers the bind; chmod makes it certain.
+  const oldMask = process.umask(0o177);
+  server.listen(opts.sockPath, () => {
+    process.umask(oldMask);
+    try { chmodSync(opts.sockPath, 0o600); } catch (e) { opts.log("error", "rpc hatch chmod 0600 failed", { sock: opts.sockPath, err: String(e) }); }
+    opts.log("info", "rpc hatch listening", { sock: opts.sockPath });
+  });
 
   return {
     sockPath: opts.sockPath,
