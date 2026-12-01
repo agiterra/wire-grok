@@ -37,6 +37,7 @@
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "fs";
+import { TurnCtx } from "./turn-ctx";
 import { join } from "path";
 import { WireConnection } from "@agiterra/wire-tools/connection";
 import { importKeyPair } from "@agiterra/wire-tools/crypto";
@@ -139,7 +140,7 @@ function activityProbe(): (() => number | null) | undefined {
   return process.env.GROK_HOME ? () => newestSessionWriteMs(process.env.GROK_HOME!) : undefined;
 }
 
-let lastCtx: { used: number; size: number | null } | null = null;
+const turnCtx = new TurnCtx();
 /** ENG-6100: the note for the next injected turn after a failed one, and whether we are inside a run of failures. */
 let pendingErrorNote = "";
 let inErrorRun = false;
@@ -157,15 +158,13 @@ const grok = new GrokAcpClient({
   onNotification: (method, params) => {
     // 0.2.2: agy reports context occupancy as session/update usage_update {used, size}. The latest one rides on the
     // next "turn completed" line, with the model, so the lane token ledger reads both from bridge.log (j:2682).
-    if (method === "session/update") {
-      const u = (params as { update?: { sessionUpdate?: string; used?: unknown; size?: unknown } }).update;
-      if (u?.sessionUpdate === "usage_update" && typeof u.used === "number") lastCtx = { used: u.used, size: typeof u.size === "number" ? u.size : null };
-    }
+    // 0.2.7: per turn only; a turn with no usage_update logs ctx null (turn-ctx.ts, ENG-6099).
+    turnCtx.observe(method, params);
     if (method === "turn/completed") {
       const turn = (params as { turn?: { id?: string; status?: string; usage?: unknown; timeout?: TimeoutInfo; err?: string; vendor?: TurnErrorFields["vendor"] } }).turn;
       // 0.2.3: status quota_exhausted|error carries err (the raw JSON-RPC error); agy-quota-watch reads these lines.
       log(["timeout", "auth_required", "quota_exhausted", "error"].includes(turn?.status ?? "") ? "error" : "info", "turn completed",
-        { status: turn?.status, model, usage: turn?.usage, ctx: lastCtx, timeout: turn?.timeout, err: turn?.err, vendor: turn?.vendor });
+        { status: turn?.status, model, usage: turn?.usage, ctx: turnCtx.take(), timeout: turn?.timeout, err: turn?.err, vendor: turn?.vendor });
       // 0.2.4 (ENG-6100): a failed model call is carried into the next turn, and the first of a run goes on the Wire.
       if (ERROR_STATUSES.includes(turn?.status ?? "")) {
         pendingErrorNote = turnErrorNote(turn ?? {}, activeBatch);
