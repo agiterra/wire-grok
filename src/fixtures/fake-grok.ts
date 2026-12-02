@@ -12,6 +12,9 @@
  *   VENDOR400     (agy, 0.2.4) the live 2026-11-30 shape of a Gemini API error: one agent_message_chunk
  *                 "\n\u26a0 INVALID_ARGUMENT (code 400): <message>\n", then end_turn with NO usage (ENG-6100 probe)
  *   VENDOR_QUOTA  (agy, 0.2.4) the same shape with RESOURCE_EXHAUSTED (code 429) (shape assumed from VENDOR400)
+ *   QUOTA_UI      (agy, 0.2.8) the weekly-cap answer as observed live 2026-12-02 (agy 1.5.13): ONE chunk
+ *                 "\n\u26a0 Individual quota reached. ... Resets in 142h28m24s.\n" with NO "STATUS (code n):" prefix, end_turn, no usage
+ *   WARN_ANSWER   (agy, 0.2.8) a chunk "\u26a0 careful" that is a real answer: end_turn WITH usage
  *   USAGE_TOP     (agy, 0.2.0) end_turn with usage at result.usage (agy's shape), not result._meta.usage
  *   QUOTA         (agy, 0.2.3) session/prompt JSON-RPC error 429 RESOURCE_EXHAUSTED (shape assumed: never observed live)
  *   RATE429       (agy, 0.2.3) session/prompt error 429 "Too many requests" (a rate limit, NOT exhaustion)
@@ -55,6 +58,15 @@ process.stdin.on("data", (chunk: string) => {
       else if (text === "AUTHREQ") {
         out({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\u26a0 Verification Required\n" } } } });
         out({ id: m.id, result: { stopReason: "end_turn" } });
+      }
+      else if (text === "QUOTA_UI") {
+        out({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text",
+          text: "\n\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 142h28m24s.\n" } } } });
+        out({ id: m.id, result: { stopReason: "end_turn" } });
+      }
+      else if (text === "WARN_ANSWER") {
+        out({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\u26a0 careful" } } } });
+        out({ id: m.id, result: { stopReason: "end_turn", usage: { totalTokens: 5 } } });
       }
       else if (text === "VENDOR400" || text === "VENDOR_QUOTA") {
         const body = text === "VENDOR400"

@@ -121,6 +121,21 @@ describe("antigravity client against the fake", () => {
     expect((h.done[2] as { vendor?: unknown }).vendor).toBeUndefined();
   });
 
+  test("0.2.8: agy's weekly-cap notice (no STATUS prefix, no usage) completes as quota_exhausted; a usage-bearing warning answer does not", async () => {
+    const h = await agy();
+    await h.c.start();
+    const { threadId } = await h.c.ensureThread(null);
+    await h.c.startTurn(threadId, "QUOTA_UI");
+    await until(() => h.done.length === 1);
+    expect(h.done[0]).toMatchObject({ status: "quota_exhausted", stopReason: "end_turn",
+      vendor: { status: null, code: null, message: expect.stringContaining("Individual quota reached"), resetsInS: 142 * 3600 + 28 * 60 + 24 } });
+    expect((h.done[0] as { err?: string }).err).toContain("Individual quota reached");
+    await h.c.startTurn(threadId, "WARN_ANSWER");
+    await until(() => h.done.length === 2);
+    expect(h.done[1]).toMatchObject({ status: "end_turn", usage: { totalTokens: 5 } });
+    expect((h.done[1] as { vendor?: unknown }).vendor).toBeUndefined();
+  });
+
   test("AGY_VENDOR_ERROR_RE: agy's whole error answer only, not a mention of one", () => {
     expect(AGY_VENDOR_ERROR_RE.exec("\n\u26a0 INVALID_ARGUMENT (code 400): * bad field.\n")?.slice(1)).toEqual(["INVALID_ARGUMENT", "400", "* bad field."]);
     expect(AGY_VENDOR_ERROR_RE.test("The log said \u26a0 INVALID_ARGUMENT (code 400): x")).toBe(false);

@@ -99,6 +99,20 @@ export const AGY_AUTH_REQUIRED_RE = /^\s*\u26a0\s*Verification Required\s*$/;
  * on the whole text, so a model that merely quotes such a line is not an error. Groups: status, code, message.
  */
 export const AGY_VENDOR_ERROR_RE = /^\s*\u26a0\s*([A-Z][A-Z_]+)\s*\(code (\d{3})\):\s*([\s\S]*?)\s*$/;
+/**
+ * 0.2.8: agy's whole answer for an error it renders for the user (google.rpc ErrorInfo uiMessage:true). The weekly
+ * Neon cap (429 RESOURCE_EXHAUSTED, reason QUOTA_EXHAUSTED) streams ONE chunk "\n\u26a0 Individual quota reached. ...
+ * Resets in 142h28m24s.\n" with NO "STATUS (code n):" prefix, then end_turn with no usage (probed live as _ephemeral
+ * 2026-12-02, agy 1.5.13; Pretzel logged 25 of these as plain end_turn 03:00-07:30Z). One line, anchored on the whole
+ * text; only trusted together with usage == null, since a real answer always carries usage.
+ */
+export const AGY_UI_NOTICE_RE = /^\s*\u26a0\s*([^\n]+?)\s*$/;
+/** "Resets in 142h28m24s" -> seconds, or null. */
+export function agyResetsInSeconds(text: string): number | null {
+  const m = /Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/.exec(text);
+  if (!m || (!m[1] && !m[2] && !m[3])) return null;
+  return Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
+}
 export const AGY_QUOTA_RE = /RESOURCE_EXHAUSTED|\bquota\b[^"]{0,80}\b(exceeded|exhausted|reached)\b|\b(exceeded|exhausted|reached)\b[^"]{0,80}\bquota\b/i;
 type Pending = { resolve: (v: Json) => void; reject: (e: Error) => void };
 
@@ -437,6 +451,12 @@ export class GrokAcpClient {
           const err = turn.text.trim();
           this.finishTurn(turn, { status: AGY_QUOTA_RE.test(err) ? "quota_exhausted" : "error", stopReason: r.stopReason ?? null,
             usage, err, vendor: { status, code: Number(code), message } });
+        } else if (this.agent === "antigravity" && usage == null && AGY_UI_NOTICE_RE.test(turn.text)) {
+          // 0.2.8: same failure, user-facing wording (weekly cap). No usage = no model answer.
+          const message = AGY_UI_NOTICE_RE.exec(turn.text)![1];
+          const err = turn.text.trim();
+          this.finishTurn(turn, { status: AGY_QUOTA_RE.test(err) ? "quota_exhausted" : "error", stopReason: r.stopReason ?? null,
+            usage, err, vendor: { status: null, code: null, message, resetsInS: agyResetsInSeconds(message) } });
         } else {
           this.finishTurn(turn, { status: r.stopReason ?? "end_turn", usage });
         }

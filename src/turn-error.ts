@@ -9,7 +9,7 @@
 export type TurnErrorFields = {
   status?: string;
   err?: string;
-  vendor?: { status?: string; code?: number; message?: string };
+  vendor?: { status?: string | null; code?: number | null; message?: string; resetsInS?: number | null };
 };
 export type UnansweredEvent = { topic: string; source?: string | null; seq?: number | null };
 
