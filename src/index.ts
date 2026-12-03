@@ -52,6 +52,7 @@ import { turnErrorNote, ERROR_STATUSES, type TurnErrorFields } from "./turn-erro
 import { newestSessionWriteMs, newestFileWriteMs } from "./session-activity.ts";
 import pkg from "../package.json" with { type: "json" };
 import { turnTimeoutFromEnv, timeoutNotice, DEFAULT_TIMEOUT_NOTIFY, type TimeoutInfo } from "./turn-timeout.js";
+import { Requeuer, agyTranscriptErrors, classifyCause, requeueConfigFromEnv, type TimeoutCause } from "./turn-requeue.ts";
 import { bootKickoffAlreadyDelivered, deriveKickoffId, isDuplicateKickoff, kickoffTaskText, markSuppressed, readKickoff, recordKickoff } from "./kickoff-once.ts";
 
 function requireEnv(name: string): string {
@@ -108,6 +109,10 @@ let activeTurnId = "";
 let activeBatch: QueuedEvent[] = [];
 let signingKey: CryptoKey | null = null;
 const turnTimeout = turnTimeoutFromEnv(process.env, (msg) => log("warn", msg));
+// 0.2.9: first-output timeouts requeue their events (turn-requeue.ts). turnStartedMs bounds the agy error read.
+const requeueCfg = requeueConfigFromEnv(process.env, (msg) => log("warn", msg));
+const requeuer = new Requeuer(requeueCfg.max);
+let turnStartedMs = 0;
 
 // System topics that must never become model turns — a model invocation per
 // keepalive is pure token burn carrying zero information.
@@ -171,7 +176,8 @@ const grok = new GrokAcpClient({
         if (!inErrorRun) reportTurnError(turn?.id ?? activeTurnId, turn ?? {}, activeBatch);
         inErrorRun = true;
       } else if (turn?.status !== "timeout" && turn?.status !== "auth_required") inErrorRun = false;
-      if (turn?.status === "timeout" && turn.timeout) reportTimeout(turn.id ?? activeTurnId, turn.timeout, activeBatch);
+      if (turn?.status === "timeout" && turn.timeout) handleTimeout(turn.id ?? activeTurnId, turn.timeout, activeBatch);
+      else requeuer.answered(activeBatch);
       if (turn?.status === "auth_required") reportAuthRequired(turn.id ?? activeTurnId, activeBatch);
       activeTurnId = "";
       activeBatch = [];
@@ -180,10 +186,39 @@ const grok = new GrokAcpClient({
   },
 });
 
+/** agy only: what agy logged as the failed model calls of this turn. A read failure is logged, never thrown. */
+function timeoutCause(): TimeoutCause {
+  const dir = process.env.AGY_GEMINI_DIR;
+  if (acpAgent !== "antigravity" || !dir || !threadId) return null;
+  try {
+    return classifyCause(agyTranscriptErrors(dir, threadId, turnStartedMs));
+  } catch (e) {
+    log("error", "agy transcript error read failed — timeout cause unknown", { dir, threadId, err: String(e), stack: (e as Error)?.stack });
+    return null;
+  }
+}
+
+/** 0.2.9: name the cause, requeue what is safe to requeue (first-output + cancel honoured), then report. */
+function handleTimeout(turnId: string, info: TimeoutInfo, batch: QueuedEvent[]): void {
+  const cause = timeoutCause();
+  const { requeue, dropped, attempt } = requeuer.decide(info, batch);
+  log(requeue.length ? "warn" : "error", "turn timeout outcome", { turnId, phase: info.phase, cause, requeued: requeue.length,
+    dropped: dropped.map((e) => ({ source: e.source, topic: e.topic, seq: e.seq ?? null })), attempt, delayMs: requeueCfg.delayMs });
+  if (requeue.length) {
+    setTimeout(() => {
+      log("info", "requeueing events of a timed-out turn", { turnId, events: requeue.length, attempt });
+      for (const ev of requeue) if (gate.push(ev)) void pump();
+    }, requeueCfg.delayMs);
+  }
+  reportTimeout(turnId, info, batch, cause,
+    requeue.length ? { count: requeue.length, attempt, max: requeueCfg.max, delaySecs: requeueCfg.delayMs / 1000 } : undefined);
+}
+
 /** A timed-out turn is announced on the Wire (ASK-54): its senders got no answer, and the lane may be wedged. */
-function reportTimeout(turnId: string, info: TimeoutInfo, batch: QueuedEvent[]): void {
+function reportTimeout(turnId: string, info: TimeoutInfo, batch: QueuedEvent[], cause: TimeoutCause = null,
+  requeue?: { count: number; attempt: number; max: number; delaySecs: number }): void {
   const { dests, payload } = timeoutNotice({
-    lane: agentId, turnId, info, batch,
+    lane: agentId, turnId, info, batch, cause, requeue, runtime: acpAgent === "antigravity" ? "agy" : "grok",
     notifyCsv: process.env.GROK_TURN_TIMEOUT_NOTIFY ?? DEFAULT_TIMEOUT_NOTIFY,
     operatorCsv: process.env.BRIDGE_CONTROL_ALLOW ?? DEFAULT_CONTROL_ALLOW,
   });
@@ -239,6 +274,7 @@ async function pump(): Promise<void> {
   log("info", "injecting turn", { events: batch.length, pending: gate.pending });
   try {
     activeBatch = batch;
+    turnStartedMs = Date.now();
     activeTurnId = await grok.startTurn(threadId, text);
   } catch (e) {
     // prompt refused (e.g. a race with an active turn): re-mark idle so the

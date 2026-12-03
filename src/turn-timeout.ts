@@ -14,6 +14,7 @@
  */
 
 import type { QueuedEvent } from "./gate.js";
+import type { TimeoutCause } from "./turn-requeue.js";
 
 export const DEFAULT_TURN_TIMEOUT_SECS = 600;
 /**
@@ -70,16 +71,33 @@ export function timeoutNotice(opts: {
   batch: QueuedEvent[];
   notifyCsv: string;
   operatorCsv: string;
+  /** 0.2.9: what the ACP agent logged as the reason (agy transcript ERROR_MESSAGE), null = none found. */
+  cause?: TimeoutCause;
+  /** 0.2.9: events put back on the queue, and after how long. Omitted = none requeued. */
+  requeue?: { count: number; attempt: number; max: number; delaySecs: number };
+  /** Display name of the ACP agent: "agy" or "grok" (default). */
+  runtime?: string;
 }): { dests: string[]; payload: Record<string, unknown> } {
   const operators = new Set(csv(opts.operatorCsv));
   const dests = new Set(csv(opts.notifyCsv));
   for (const e of opts.batch) if (operators.has(e.source)) dests.add(e.source);
   dests.delete(opts.lane);
   const mins = Math.round(opts.info.idleMs / 6000) / 10;
+  const rt = opts.runtime ?? "grok";
   const outcome = opts.info.cancelHonored
     ? "session/cancel was honoured"
-    : "session/cancel was NOT honoured within the grace period, so the grok child may be wedged and the lane may need a restart";
+    : `session/cancel was NOT honoured within the grace period, so the ${rt} child may be wedged and the lane may need a restart`;
   const events = opts.batch.map((e) => ({ source: e.source, topic: e.topic, seq: e.seq ?? null }));
+  const c = opts.cause;
+  const causeText = c
+    ? ` Cause: ${c.kind === "vendor_capacity" ? "vendor 503, no model capacity" : "vendor error"} (${c.count} failed model call(s) since the prompt; last: ${c.last}).`
+    : "";
+  const rq = opts.requeue;
+  const evList = `${events.length} event(s) (${events.map((e) => `${e.source}${e.seq != null ? ` seq ${e.seq}` : ""}`).join(", ")})`;
+  const fate = rq && rq.count > 0
+    ? `${rq.count} of its ${evList} go back on the queue in ${rq.delaySecs} s (attempt ${rq.attempt}/${rq.max}).` +
+      (rq.count < events.length ? ` ${events.length - rq.count} reached the requeue limit and got no answer.` : "")
+    : `Its ${evList} got no answer.`;
   return {
     dests: [...dests],
     payload: {
@@ -89,11 +107,12 @@ export function timeoutNotice(opts: {
       phase: opts.info.phase ?? "idle",
       cancel_honored: opts.info.cancelHonored,
       events,
+      cause: c ?? null,
+      requeued: rq?.count ?? 0,
       text:
         `${opts.lane}: turn ${opts.turnId} TIMED OUT after ${mins} min with ` +
-        `${opts.info.phase === "first-output" ? "NOTHING at all from grok since the prompt (wedged before its first output)" : "no output from grok"}; ${outcome}. ` +
-        `Its ${events.length} event(s) (${events.map((e) => `${e.source}${e.seq != null ? ` seq ${e.seq}` : ""}`).join(", ")}) ` +
-        `got no answer. Queued events continue.`,
+        `${opts.info.phase === "first-output" ? `NOTHING at all from ${rt} since the prompt (wedged before its first output)` : `no output from ${rt}`}; ${outcome}.` +
+        `${causeText} ${fate} Queued events continue.`,
     },
   };
 }
